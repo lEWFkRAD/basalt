@@ -283,9 +283,18 @@ __global__ void __launch_bounds__(128) f32_rows_dot_kernel(const float* __restri
 // of a block read the same weights, so those come from L1.
 // Adapted from Infernix (Ian Ranson and contributors), Apache-2.0: see THIRD_PARTY_LICENSES - its
 // bf16_gdn_gating_proj_gemm_mma fuses the same gating into the a/b projection's epilogue over a split K.
+// Thread block clusters exist from sm_90 on. BASALT_NO_CLUSTERS is defined by the build when its
+// architecture has none (the define reaches the host pass, __CUDA_ARCH__ alone does not).
+#if defined(BASALT_NO_CLUSTERS) || (defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900)
+#define DENSE_OPS_NO_CLUSTERS 1
+#else
+#define DENSE_OPS_NO_CLUSTERS 0
+#endif
+
 constexpr int GP_AHEAD = 1;   // K / GP_S must be a multiple of 32 GP_AHEAD
 constexpr int GP_HV = 48, GP_S = 8, GP_TT = 64, GP_LD = 2 * GP_HV + 8, GP_NF = 2 * GP_HV / 8;
 // In: FP32 x (two BF16 terms) or BF16 x (exact: one term)
+#if !DENSE_OPS_NO_CLUSTERS
 template <class In>
 __global__ void __cluster_dims__(1, 1, GP_S) __launch_bounds__(128)
     gdn_gating_proj_kernel(const In* __restrict__ x, const uint16_t* __restrict__ w, const float* __restrict__ dt,
@@ -392,6 +401,7 @@ __global__ void __cluster_dims__(1, 1, GP_S) __launch_bounds__(128)
     }
     cluster.sync();   // no block leaves while another still reads its partial sums
 }
+#endif  // !DENSE_OPS_NO_CLUSTERS
 
 // Block (row t, head j): j < n_head a query head, else a key/value head; one thread per head dim.
 __device__ __forceinline__ float ldf(const float* p) { return *p; }
@@ -735,6 +745,13 @@ void f32_rows_dot(const float* x, const float* w, float* y, int64_t T, int64_t N
 void gdn_gating_proj(const float* x, const uint16_t* w_ab, const float* dt, const float* ssm_a, float* gate, float* beta,
                      int64_t T, int64_t HV, int64_t K, void* stream) {
     if (T <= 0) return;
+#if DENSE_OPS_NO_CLUSTERS
+    // The split-K partials meet through distributed shared memory, which this architecture has not got;
+    // a non-cluster form of this prompt product is milestone-2 work.
+    (void) x; (void) w_ab; (void) dt; (void) ssm_a; (void) gate; (void) beta; (void) HV; (void) K; (void) stream;
+    basalt::log::error("basalt", "gdn_gating_proj: the cluster path is not built for this architecture");
+    std::exit(1);
+#else
     if (HV != GP_HV || K % (32 * GP_AHEAD * GP_S) != 0) {
         basalt::log::error("basalt", "gdn_gating_proj: HV %lld K %lld", (long long) HV, (long long) K);
         std::exit(1);
@@ -742,10 +759,16 @@ void gdn_gating_proj(const float* x, const uint16_t* w_ab, const float* dt, cons
     gdn_gating_proj_kernel<float><<<dim3((unsigned) ((T + GP_TT - 1) / GP_TT), 1, GP_S), 128, 0, (cudaStream_t) stream>>>(
         x, w_ab, dt, ssm_a, gate, beta, T, K);
     check("gdn_gating_proj");
+#endif  // DENSE_OPS_NO_CLUSTERS
 }
 void gdn_gating_proj(const uint16_t* x, const uint16_t* w_ab, const float* dt, const float* ssm_a, float* gate, float* beta,
                      int64_t T, int64_t HV, int64_t K, void* stream) {
     if (T <= 0) return;
+#if DENSE_OPS_NO_CLUSTERS
+    (void) x; (void) w_ab; (void) dt; (void) ssm_a; (void) gate; (void) beta; (void) HV; (void) K; (void) stream;
+    basalt::log::error("basalt", "gdn_gating_proj: the cluster path is not built for this architecture");
+    std::exit(1);
+#else
     if (HV != GP_HV || K % (32 * GP_AHEAD * GP_S) != 0) {
         basalt::log::error("basalt", "gdn_gating_proj: HV %lld K %lld", (long long) HV, (long long) K);
         std::exit(1);
@@ -753,6 +776,7 @@ void gdn_gating_proj(const uint16_t* x, const uint16_t* w_ab, const float* dt, c
     gdn_gating_proj_kernel<__nv_bfloat16><<<dim3((unsigned) ((T + GP_TT - 1) / GP_TT), 1, GP_S), 128, 0, (cudaStream_t) stream>>>(
         reinterpret_cast<const __nv_bfloat16*>(x), w_ab, dt, ssm_a, gate, beta, T, K);
     check("gdn_gating_proj");
+#endif  // DENSE_OPS_NO_CLUSTERS
 }
 
 namespace {
