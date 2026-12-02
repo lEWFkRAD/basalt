@@ -88,14 +88,27 @@ __device__ __forceinline__ void mma(float (&d)[4], unsigned a0, unsigned a1, uns
 __device__ __forceinline__ unsigned s8x2_bf16(unsigned x) {
     const float f0 = __int_as_float(0x4B000000 | ((x ^ 0x80u) & 0xffu)) - 8388736.0f;
     const float f1 = __int_as_float(0x4B000000 | (((x >> 8) ^ 0x80u) & 0xffu)) - 8388736.0f;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900
+    // cvt.rn.bf16x2.f32 is sm_90+; the values are small integers, exact in bf16 either way
+    const __nv_bfloat162 v = __floats2bfloat162_rn(f0, f1);
+    return *reinterpret_cast<const unsigned*>(&v);
+#else
     unsigned h;
     asm("cvt.rn.bf16x2.f32 %0, %1, %2;" : "=r"(h) : "f"(f1), "f"(f0));
     return h;
+#endif
 }
 __device__ __forceinline__ unsigned bf16x2_mul(unsigned a, unsigned b) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900
+    // mul.rn.bf16x2 is sm_90+; __hmul2 rounds the same way on the older targets
+    const __nv_bfloat162 r = __hmul2(*reinterpret_cast<const __nv_bfloat162*>(&a),
+                                     *reinterpret_cast<const __nv_bfloat162*>(&b));
+    return *reinterpret_cast<const unsigned*>(&r);
+#else
     unsigned d;
     asm("mul.rn.bf16x2 %0, %1, %2;" : "=r"(d) : "r"(a), "r"(b));
     return d;
+#endif
 }
 __device__ __forceinline__ uint4 ld_nc16(const void* p) {
     uint4 v;
