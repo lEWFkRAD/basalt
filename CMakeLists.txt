@@ -63,6 +63,13 @@ foreach(_a IN LISTS CMAKE_CUDA_ARCHITECTURES)
   endif()
   set(BASALT_CUDA_ARCH_A "${_arch_a}")
 endforeach()
+# Thread block clusters (and the distributed shared memory the fused kernels merge through) exist from
+# sm_90 on. On the Ampere/Ada lane the cluster kernels are compiled out and their entry points route to
+# the portable split paths; this define reaches the host and device passes of a .cu file alike (the host
+# pass has no __CUDA_ARCH__ to test).
+if(BASALT_CUDA_ARCH_A STREQUAL "86-real" OR BASALT_CUDA_ARCH_A STREQUAL "89-real")
+  add_compile_definitions(BASALT_NO_CLUSTERS=1)
+endif()
 if(CMAKE_CUDA_COMPILER_VERSION VERSION_LESS 13.0)
   message(FATAL_ERROR "CUDA ${CMAKE_CUDA_COMPILER_VERSION}: basalt needs CUDA 13.0 or newer")
 endif()
