@@ -175,7 +175,10 @@ __device__ __forceinline__ void rec_sync() {
 
 // Below sm_90 (a peer-tier build for an older card) the cluster machinery does not exist: only the SPLIT
 // instantiation is compiled there, where `cluster` is always null, so its type degenerates to void*.
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900
+// BASALT_NO_CLUSTERS is defined by the build for such an architecture and reaches the host pass too (which
+// has no __CUDA_ARCH__), so the launchers below gate the same way the kernels do; __CUDA_ARCH__ covers a
+// device-only inclusion of this file (the mid chain) under a build that did not define it.
+#if defined(BASALT_NO_CLUSTERS) || (defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900)
 #define DM_REC_NO_CLUSTERS 1
 using DmRecClusterPtr = void*;
 #else
@@ -456,6 +459,7 @@ __global__ void __cluster_dims__(4, 1, 1) __launch_bounds__(S) rec_seg_kernel(co
     cg::cluster_group cl = cg::this_cluster();
     rec_block<MAXT, NJ, false>(seg_args(a0, r, state_off, dst, off_c, off_hv), r.n, blockIdx.x / 4, blockIdx.x % 4, sm, &cl);
 }
+#endif  // !DM_REC_NO_CLUSTERS
 
 // rec_split_kernel over a segmented window (rec_seg_kernel's rows), without clusters (a cluster launch keeps at most two
 // blocks on an SM whatever its size, too few for two segments' heads in one wave), the gates from dec_gdn_gates (every
@@ -489,8 +493,6 @@ __global__ void __launch_bounds__(128) gates_kernel(const DecRecArgs a, int n_to
     ab_pair<NJ>(a, wab, t, lane, dt, sa, al, be);
     if (lane == 0) { gates[(size_t) t * a.h_v + gh] = al; gates[((size_t) n_tok + t) * a.h_v + gh] = be; }
 }
-#endif  // !DM_REC_NO_CLUSTERS
-
 // one warp per (token, value head): the head's four 32-value sums of squares in rank order, then norm_q8 per rank
 __global__ void __launch_bounds__(128) rec_norm_kernel(const DecRecArgs a, int T) {
     if (a.early_trigger) pdl_launch_dependents();   // the out projection may stage its weights
@@ -534,9 +536,13 @@ static void by_width(int n_embd, int max_t, L launch) {
         else launch(K<16, 10>::f);
     }
 }
+#if !DM_REC_NO_CLUSTERS
 template<int MAXT, int NJ> struct RecK { static constexpr auto f = rec_kernel<MAXT, NJ>; };
+#endif  // !DM_REC_NO_CLUSTERS
 template<int MAXT, int NJ> struct SplitK { static constexpr auto f = rec_split_kernel<MAXT, NJ>; };
+#if !DM_REC_NO_CLUSTERS
 template<int MAXT, int NJ> struct SegK { static constexpr auto f = rec_seg_kernel<MAXT, NJ>; };
+#endif  // !DM_REC_NO_CLUSTERS
 template<int MAXT, int NJ> struct SplitSegK { static constexpr auto f = rec_split_seg_kernel<MAXT, NJ>; };
 
 void dec_gdn_rec(const DecRecArgs& a, int n_tok, void* stream) {
@@ -547,9 +553,32 @@ void dec_gdn_rec(const DecRecArgs& a, int n_tok, void* stream) {
     }
     const dim3 grid((unsigned) (mapped_heads(a) * 4)), block(S);
     const cudaStream_t s = (cudaStream_t) stream;
+#if DM_REC_NO_CLUSTERS
+    // No clusters on this architecture: the same bits in two launches (dec_gdn_rec_split's kernel, then
+    // dec_gdn_rec_norm over it), the split kernel's raw output in a scratch buffer over the window's rows.
+    // state_out is a cluster-path feature: rec_block writes it only on the cluster instantiation.
+    if (a.state_out) {
+        basalt::log::error("basalt", "dec_gdn_rec: state_out needs the cluster path, not built for this architecture");
+        std::exit(1);
+    }
+    DecRecArgs a2 = a;
+    float* raw = nullptr;
+    const size_t raw_bytes = (size_t) n_tok * (size_t) mapped_heads(a) * S * sizeof(float);
+    if (cudaMallocAsync(&raw, raw_bytes, s) != cudaSuccess) {
+        basalt::log::error("basalt", "dec_gdn_rec: the raw output scratch allocation failed");
+        std::exit(1);
+    }
+    a2.o = raw;
+    by_width<SplitK>(a.n_embd, n_tok, [&](auto k) { launch_pdl(k, grid, block, 0, s, a2, n_tok); });
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) { basalt::log::error("basalt", "dec_gdn_rec: %s", cudaGetErrorString(e)); std::exit(1); }
+    dec_gdn_rec_norm(a2, n_tok, stream);
+    cudaFreeAsync(raw, s);
+#else
     by_width<RecK>(a.n_embd, n_tok, [&](auto k) { launch_pdl(k, grid, block, 0, s, a, n_tok); });
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) { basalt::log::error("basalt", "dec_gdn_rec: %s", cudaGetErrorString(e)); std::exit(1); }
+#endif
 }
 
 void dec_gdn_rec_seg(const DecRecArgs& a, const SegRow* rows, size_t state_off, int n_rows, int max_n, void* stream,
@@ -561,9 +590,17 @@ void dec_gdn_rec_seg(const DecRecArgs& a, const SegRow* rows, size_t state_off, 
     }
     const dim3 grid((unsigned) (a.h_v * 4), (unsigned) n_rows), block(S);
     const cudaStream_t s = (cudaStream_t) stream;
+#if DM_REC_NO_CLUSTERS
+    // The segmented cluster launch is not built on this architecture; the same window runs through
+    // dec_gdn_rec_seg_split on the gates dec_gdn_gates writes (its caller sizes that buffer).
+    (void) grid; (void) block; (void) s;
+    basalt::log::error("basalt", "dec_gdn_rec_seg: the cluster path is not built for this architecture; use dec_gdn_rec_seg_split");
+    std::exit(1);
+#else
     by_width<SegK>(a.n_embd, max_n, [&](auto k) { launch_pdl(k, grid, block, 0, s, a, rows, state_off, dst, off_c, off_hv); });
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) { basalt::log::error("basalt", "dec_gdn_rec_seg: %s", cudaGetErrorString(e)); std::exit(1); }
+#endif
 }
 
 void dec_gdn_gates(const DecRecArgs& a, int n_tok, float* gates, void* stream) {
