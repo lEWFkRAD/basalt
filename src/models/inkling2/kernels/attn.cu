@@ -355,9 +355,19 @@ __global__ void __launch_bounds__(kHeadDim) attn_combine_kernel(AttnArgs a, int 
 // attn_split_kernel, and blocks 0..2 of the cluster merge one head each from the slices' shared memory as
 // attn_combine_kernel does: the same arithmetic in the same order as the three kernels. A longer window keeps the three:
 // each block would prepare up to all of its rows, and a cluster holds its idle slices' blocks.
+// Thread block clusters exist from sm_90 on. BASALT_NO_CLUSTERS is defined by the build when its
+// architecture has none (the define reaches the host pass, __CUDA_ARCH__ alone does not); the fused kernel
+// below is then compiled out and attention_window runs every window as the portable three kernels.
+#if defined(BASALT_NO_CLUSTERS) || (defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900)
+#define INK_ATTN_NO_CLUSTERS 1
+#else
+#define INK_ATTN_NO_CLUSTERS 0
+#endif
+
 constexpr int kClusterSplits = 8;
 constexpr int kFusedRows = 3;
 
+#if !INK_ATTN_NO_CLUSTERS
 // ROWS: the window rows a block may prepare (2 for windows of 1-2 rows, 3 for 3)
 template <int ROWS>
 struct FusedSmem {
@@ -630,6 +640,7 @@ __global__ void __cluster_dims__(1, 1, kClusterSplits) __launch_bounds__(kWarps 
     // are complete, their values are in the stores above
     asm volatile("barrier.cluster.arrive.relaxed.aligned;\n\tbarrier.cluster.wait.aligned;" ::: "memory");
 }
+#endif  // !INK_ATTN_NO_CLUSTERS
 
 int launch_splits(int64_t max_keys) {
     return (int) std::min<int64_t>(kMaxSplits, std::max<int64_t>(1, (max_keys + kUnit - 1) / kUnit));
@@ -673,6 +684,13 @@ void attention_decode(const AttnArgs& a, int rows, int64_t max_keys, void* scrat
 
 void attention_window(const AttnPrep& pa, const AttnArgs& a, int rows, int64_t max_keys, void* scratch, void* stream) {
     if (rows <= 0) return;
+#if INK_ATTN_NO_CLUSTERS
+    // No clusters on this architecture: every window runs as the portable three kernels (prepare, the
+    // split kernel over the cache in its stored format, the combine), whatever its size.
+    decode_prepare(pa, rows, stream);
+    attention_decode(a, rows, max_keys, scratch, nullptr, stream);
+    return;
+#else
     if (rows > kFusedRows || launch_splits(max_keys) > kClusterSplits || a.q8 == nullptr || a.seg.at.n > 0) {
         decode_prepare(pa, rows, stream);
         attention_decode(a, rows, max_keys, scratch, nullptr, stream);
@@ -708,6 +726,7 @@ void attention_window(const AttnPrep& pa, const AttnArgs& a, int rows, int64_t m
         else bk::launch_pdl(attn_fused_kernel<false, false, 3>, grid, dim3(kWarps * 32), sizeof(FusedSmem<3>), s, pa, a);
     }
     check("attention_window");
+#endif  // INK_ATTN_NO_CLUSTERS
 }
 
 }  // namespace basalt::models::inkling2
